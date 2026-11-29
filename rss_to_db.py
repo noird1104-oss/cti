@@ -1,33 +1,53 @@
-from db import get_conn
 import feedparser
-import psycopg2
+import requests
 
+from db import get_conn
 
-FEEDS = {
-    "The Hacker News": "https://feeds.feedburner.com/TheHackersNews",
-    "JPCERT/CC": "https://www.jpcert.or.jp/rss/jpcert.rdf",
-    "CISA": "https://www.cisa.gov/cybersecurity-advisories/all.xml",
-}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; cti-rss-bot/1.0)"}
+MAX_BYTES = 5_000_000
 
 conn = get_conn()
 cur = conn.cursor()
-new_count = 0
+cur.execute("SELECT id, name, url FROM feeds WHERE enabled ORDER BY id")
+feeds = cur.fetchall()
+print(f"取得対象の情報源: {len(feeds)}件")
 
-for name, url in FEEDS.items():
-    feed = feedparser.parse(url)
-    for e in feed.entries:
-        cur.execute(
-            """
-            INSERT INTO articles (source_type, source_name, title, url, published, summary)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (url) DO NOTHING
-            """,
-            ("rss", name, e.get("title"), e.get("link"),
-             e.get("published"), e.get("summary")),
-        )
-        new_count += cur.rowcount
+total_new = 0
+for feed_id, name, url in feeds:
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        r.raise_for_status()
+        if len(r.content) > MAX_BYTES:
+            raise ValueError("ファイルが大きすぎます")
+        parsed = feedparser.parse(r.content)
+        if not parsed.entries:
+            raise ValueError("記事を読み取れませんでした")
+        new = 0
+        for e in parsed.entries:
+            link = e.get("link")
+            if not link:
+                continue
+            cur.execute(
+                """
+                INSERT INTO articles (source_type, source_name, title, url, published, summary)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (url) DO NOTHING
+                """,
+                ("rss", name, e.get("title"), link, e.get("published"), e.get("summary")),
+            )
+            new += cur.rowcount
+        status = f"OK: {len(parsed.entries)}件取得 / 新規{new}件"
+        total_new += new
+    except Exception as ex:
+        conn.rollback()
+        status = f"エラー: {str(ex)[:150]}"
+    cur.execute(
+        "UPDATE feeds SET last_fetched_at = NOW(), last_status = %s WHERE id = %s",
+        (status, feed_id),
+    )
+    conn.commit()
+    print(f"- {name}: {status}")
 
-conn.commit()
 cur.close()
 conn.close()
-print(f"新しく保存した記事: {new_count}件")
+print(f"新しく保存した記事: {total_new}件")
