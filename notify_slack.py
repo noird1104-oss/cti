@@ -1,19 +1,20 @@
+import os
 import sys
 import time
 
 import requests
 
 from db import get_conn
-
-import os
+from notify_rules import find_matches, load_settings
 
 WEBHOOK = os.environ.get("SLACK_WEBHOOK_URL")
-MAX_PER_RUN = 5   # 1回の実行で送る最大件数(通知の連投を防ぐ)
+DRY = "--dry-run" in sys.argv
+LABEL = {"high": "🔴 重要", "medium": "🟡 注意", "low": "⚪ 参考"}
 
 
 def esc(text):
     # Slackの特殊記号を無害化(記事の文章で @channel などが発動しないように)
-    return (str(text or "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def safe_url(url):
@@ -25,10 +26,13 @@ def post(text):
     r.raise_for_status()
 
 
-def build(row):
-    _id, title, url, source, summary, info = row
+def build(row, watch):
+    _id, title, url, source, summary, info, hay, imp, _notified = row
     info = info if isinstance(info, dict) else {}
-    lines = [f"🔴 *重要* <{safe_url(url)}|{esc(title)}>", f"_{esc(source)}_"]
+    hits = [k for k in watch if k.lower() in (hay or "").lower()]
+    lines = [f"{LABEL.get(imp, '⚪ 参考')} <{safe_url(url)}|{esc(title)}>", f"_{esc(source)}_"]
+    if hits:
+        lines.append("👁 ウォッチ一致: " + ", ".join(esc(h) for h in hits[:5]))
     if summary:
         lines.append(esc(summary))
     if info.get("vuln_summary"):
@@ -42,7 +46,7 @@ def build(row):
     return "\n".join(lines)
 
 
-if not WEBHOOK:
+if not WEBHOOK and not DRY:
     print("SLACK_WEBHOOK_URL が設定されていません")
     sys.exit(1)
 
@@ -52,27 +56,26 @@ if "--test" in sys.argv:
     sys.exit(0)
 
 conn = get_conn()
-cur = conn.cursor()
-cur.execute(
-    """
-    SELECT id, COALESCE(title_ja, title), url, source_name, summary_ja, ai_info
-    FROM articles
-    WHERE notified_at IS NULL
-      AND ai_extracted_at IS NOT NULL
-      AND ai_info->>'importance' IN ('high', 'medium')
-      AND created_at > NOW() - INTERVAL '1 day'
-    ORDER BY id
-    LIMIT %s
-    """,
-    (MAX_PER_RUN,),
-)
-rows = cur.fetchall()
+settings = load_settings(conn)
+
+if not settings["enabled"]:
+    print("通知は無効に設定されています(画面の「Slack通知の設定」で変更できます)")
+    sys.exit(0)
+
+rows = find_matches(conn, settings, only_unnotified=True, limit=settings["max_per_run"])
 print(f"通知対象: {len(rows)}件")
 
+if DRY:
+    for r in rows:
+        print(f"- id={r[0]} [{r[7]}] {r[1]}")
+    print("(--dry-run のため、送信していません)")
+    sys.exit(0)
+
+cur = conn.cursor()
 sent = 0
 for row in rows:
     try:
-        post(build(row))
+        post(build(row, settings["watch_keywords"]))
         cur.execute("UPDATE articles SET notified_at = NOW() WHERE id = %s", (row[0],))
         conn.commit()
         sent += 1
