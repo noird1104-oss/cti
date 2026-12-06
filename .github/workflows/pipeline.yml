@@ -34,6 +34,12 @@ jobs:
       - name: 重要情報の抽出
         if: ${{ !cancelled() }}
         run: python ai_extract.py
+      - name: タグ付け
+        if: ${{ !cancelled() }}
+        run: python ai_tag.py
       - name: Slack通知
         if: ${{ !cancelled() }}
         run: python notify_slack.py
+      - name: 古いデータの整理
+        if: ${{ !cancelled() }}
+        run: python cleanup.py

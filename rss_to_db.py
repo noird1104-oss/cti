@@ -30,10 +30,11 @@ for feed_id, name, url in feeds:
             cur.execute(
                 """
                 INSERT INTO articles (source_type, source_name, title, url, published, summary)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                SELECT %s, %s, %s, %s, %s, %s
+                WHERE NOT EXISTS (SELECT 1 FROM deleted_urls WHERE url = %s)
                 ON CONFLICT (url) DO NOTHING
                 """,
-                ("rss", name, e.get("title"), link, e.get("published"), e.get("summary")),
+                ("rss", name, e.get("title"), link, e.get("published"), e.get("summary"), link),
             )
             new += cur.rowcount
         status = f"OK: {len(parsed.entries)}件取得 / 新規{new}件"

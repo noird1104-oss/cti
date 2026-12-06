@@ -1,21 +1,22 @@
-from db import get_conn
 import json
+from collections import Counter
 
 import pandas as pd
-import psycopg2
 import streamlit as st
 
+from db import get_conn
+from taxonomy import CATEGORIES, CATEGORY_ICON, TAGS
 
 st.set_page_config(page_title="脅威インテリジェンス", layout="wide")
 st.title("インテリジェンス")
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300)
 def load_articles():
     conn = get_conn()
     df = pd.read_sql(
-        "SELECT id, source_name, title, title_ja, url, published, "
-        "summary, summary_ja, ai_info, created_at "
+        "SELECT id, source_name, title, title_ja, url, published, summary, summary_ja, "
+        "ai_info, category, tags, created_at "
         "FROM articles ORDER BY created_at DESC, id DESC",
         conn,
     )
@@ -25,45 +26,77 @@ def load_articles():
 
 df = load_articles()
 df["info"] = df["ai_info"].apply(lambda x: x if isinstance(x, dict) else {})
+df["tag_list"] = df["tags"].apply(lambda x: list(x) if isinstance(x, (list, tuple)) else [])
 df["cves"] = df["info"].apply(lambda d: d.get("cves", []))
-df["actors"] = df["info"].apply(lambda d: d.get("threat_actors", []))
 df["importance"] = df["info"].apply(lambda d: d.get("importance", ""))
 df["info_text"] = df["info"].apply(lambda d: json.dumps(d, ensure_ascii=False))
+df["tags_text"] = df["tag_list"].apply(" ".join)
+df["cat_text"] = df["category"].apply(lambda x: x if isinstance(x, str) else "")
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("保存済み記事", len(df))
 c2.metric("重要(high)", int((df["importance"] == "high").sum()))
 c3.metric("CVEを含む記事", int((df["cves"].str.len() > 0).sum()))
-c4.metric("AI抽出済み", f"{df['ai_info'].notna().mean() * 100:.0f}%" if len(df) else "0%")
+c4.metric("タグ付け済み", f"{(df['cat_text'] != '').mean() * 100:.0f}%" if len(df) else "0%")
 
-left, mid, right = st.columns([3, 1, 1])
-keyword = left.text_input("キーワード検索(タイトル・要約・CVE・アクター・IOC)")
-only_high = mid.checkbox("重要(high)のみ")
+cat_counts = Counter(c for c in df["cat_text"] if c)
+tag_counts = Counter(t for lst in df["tag_list"] for t in lst)
+
+keyword = st.text_input("キーワード検索(タイトル・要約・CVE・タグ・IOC)")
+f1, f2, f3 = st.columns([1.3, 2.4, 1])
+cat_sel = f1.selectbox(
+    "カテゴリ",
+    ["すべて"] + CATEGORIES,
+    format_func=lambda c: c if c == "すべて"
+    else f"{CATEGORY_ICON.get(c, '')} {c}({cat_counts.get(c, 0)})",
+)
+tag_sel = f2.multiselect("タグ", TAGS, format_func=lambda t: f"{t}({tag_counts.get(t, 0)})")
 sources = ["すべて"] + sorted(df["source_name"].dropna().unique().tolist())
-selected = right.selectbox("情報源", sources)
+src_sel = f3.selectbox("情報源", sources)
 
-filtered = df
-if selected != "すべて":
-    filtered = filtered[filtered["source_name"] == selected]
+o1, o2, _ = st.columns([1, 1, 3])
+tag_any = o1.checkbox("タグはいずれか一致", help="オフ: 選んだタグをすべて含む記事だけ")
+only_high = o2.checkbox("重要(high)のみ")
+
+f = df
+if cat_sel != "すべて":
+    f = f[f["cat_text"] == cat_sel]
+if tag_sel:
+    want = set(tag_sel)
+    if tag_any:
+        f = f[f["tag_list"].apply(lambda lst: bool(want & set(lst)))]
+    else:
+        f = f[f["tag_list"].apply(lambda lst: want <= set(lst))]
+if src_sel != "すべて":
+    f = f[f["source_name"] == src_sel]
 if only_high:
-    filtered = filtered[filtered["importance"] == "high"]
+    f = f[f["importance"] == "high"]
 if keyword:
-    mask = False
-    for col in ["title", "title_ja", "summary", "summary_ja", "info_text"]:
-        mask = mask | filtered[col].str.contains(keyword, case=False, na=False)
-    filtered = filtered[mask]
+    mask = pd.Series(False, index=f.index)
+    for col in ["title", "title_ja", "summary", "summary_ja", "info_text", "tags_text"]:
+        mask = mask | f[col].str.contains(keyword, case=False, na=False, regex=False)
+    f = f[mask]
 
-st.caption(f"{len(filtered)}件を表示中")
+st.caption(f"{len(f)}件が該当(新しい順に最大50件を表示)")
 
-LABEL = {"high": "🔴重要", "medium": "🟡注意", "low": ""}
+LABEL = {"high": "🔴 重要", "medium": "🟡 注意", "low": ""}
 
-for _, row in filtered.head(50).iterrows():
+for _, row in f.head(50).iterrows():
     info = row["info"]
     with st.container(border=True):
         title = row["title_ja"] if pd.notna(row["title_ja"]) else row["title"]
-        badge = LABEL.get(row["importance"], "")
-        st.markdown(f"{badge} **[{title}]({row['url']})**")
-        st.caption(f"{row['source_name']} ・ {row['published']}")
+        icon = CATEGORY_ICON.get(row["cat_text"], "")
+        st.markdown(f"{LABEL.get(row['importance'], '')} {icon} **[{title}]({row['url']})**")
+        meta = [row["source_name"], row["published"]]
+        st.caption(" ・ ".join(str(m) for m in meta if isinstance(m, str) and m))
+
+        chips = []
+        if row["cat_text"]:
+            chips.append(f"**{row['cat_text']}**")
+        chips += [f"`{t}`" for t in row["tag_list"]]
+        if chips:
+            st.markdown(" ".join(chips))
+
         if pd.notna(row["summary_ja"]):
             st.write(row["summary_ja"])
         if info.get("vuln_summary"):
