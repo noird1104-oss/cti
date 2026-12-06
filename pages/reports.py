@@ -4,6 +4,7 @@ from db import get_conn
 
 st.set_page_config(page_title="日次レポート", layout="wide")
 st.title("日次 脅威インテリジェンスレポート")
+st.caption("レポートは、作成から約14日で自動的に削除されます。")
 
 conn = get_conn()
 cur = conn.cursor()

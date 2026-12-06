@@ -321,7 +321,7 @@ def save_report(conn, rep, pdf):
            ON CONFLICT (report_date) DO UPDATE SET title = EXCLUDED.title, summary = EXCLUDED.summary, pdf = EXCLUDED.pdf,
                stats = EXCLUDED.stats, agents = EXCLUDED.agents, created_at = NOW()""",
         (rep["date"], f"日次脅威インテリジェンスレポート {rep['date']}", rep["summary"], psycopg2.Binary(pdf), Json(rep["stats"]), Json(rep["agents"])))
-    cur.execute("DELETE FROM reports WHERE report_date < CURRENT_DATE - 180")
+    cur.execute("DELETE FROM reports WHERE report_date < CURRENT_DATE - %s", (max(int(os.environ.get("REPORT_RETENTION_DAYS") or 14), 1),))
     conn.commit()
 
 
