@@ -341,6 +341,25 @@ def save_report(conn, rep, pdf):
     conn.commit()
 
 
+def save_with_retry(rep, pdf):
+    import time
+    from db import get_conn
+    for attempt in range(1, 4):
+        conn = get_conn()
+        try:
+            save_report(conn, rep, pdf)
+            return
+        except Exception as e:
+            print(f"保存に失敗しました({attempt}/3): {e}")
+            time.sleep(5)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise RuntimeError("データベースへの保存に失敗しました")
+
+
 def notify(rep):
     url = os.environ.get("SLACK_WEBHOOK_URL")
     if not url:
@@ -380,6 +399,7 @@ def main():
     if not cands:
         print("対象期間に、AI抽出済みの記事がありません。レポートは作成しません")
         return
+    conn.close()   # 長い処理の間は、データベースにつなぎっぱなしにしない(途中で切断されるため)
     rep = generate(cands, args.max_articles, datetime.now(JST), hours)
     pdf = build_pdf(rep)
     print(f"PDFを作成しました({len(pdf) // 1024}KB)")
@@ -387,7 +407,7 @@ def main():
         open(args.out, "wb").write(pdf)
         print("保存:", args.out)
     if not args.no_save:
-        save_report(conn, rep, pdf)
+        save_with_retry(rep, pdf)
         print("データベースに保存しました")
         if not args.no_notify:
             try:
