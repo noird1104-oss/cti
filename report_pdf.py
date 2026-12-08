@@ -99,7 +99,11 @@ def build_pdf(rep):
 
     # ---- 1 サマリー ----
     section("1. エグゼクティブサマリー")
-    story.append(P(esc(rep["summary"]) or "本日は要約を作成できませんでした。"))
+    box = Table([[P(esc(rep["summary"]) or "本日は要約を作成できませんでした。")]], colWidths=[PAGE_W])
+    box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), LIGHT), ("LINEBEFORE", (0, 0), (0, -1), 3, TEAL),
+                             ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                             ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
+    story.append(box)
     if rep["priorities"]:
         story.append(Spacer(1, 6))
         story.append(P("本日の優先事項", "h2"))

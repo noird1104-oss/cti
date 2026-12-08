@@ -54,7 +54,9 @@ MITIGATION = """あなたは企業のセキュリティ担当者向けに、対�
 入力(JSON): @@DATA@@"""
 
 EDITOR = """あなたは日次の脅威インテリジェンスレポートの編集長です。下の情報だけを根拠に、JSONだけを返してください。
-- summary: セキュリティ担当者向けの要約(日本語、4〜6文)。最も重要な動きを先に書く。
+- summary: エグゼクティブサマリー。日本語で300文字程度(280〜320文字)の、1つの段落。箇条書きにせず、です・ます調で書く。
+  次の順に、分析した内容を書く: (1)本日最も重要な動きと、影響を受ける対象 (2)悪用が確認された脆弱性や、CVSSの高い脆弱性 (3)脅威アクターや攻撃手法の傾向 (4)読者がまず取るべき行動。
+  入力の情報から言えることだけを書き、推測は「可能性があります」と明記する。
 - priorities: 本日の優先事項(最大3件)。title(30字以内)、reason(80字以内)、refs(記事ID)。
 - outlook: 今後数日で注意すべき点(日本語、1〜2文。根拠がなければ空文字)。
 - 入力にないCVE番号・数値・組織名は書かない。URLは書かない。
@@ -95,6 +97,16 @@ def scrub_cves(text, known):
 
 def valid_refs(refs, sids):
     return [r for r in strs(refs) if r in sids][:3]
+
+
+def fit_summary(text, limit=360):
+    """サマリーが長すぎるときは、文の区切り(。)で切る"""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    i = cut.rfind("。")
+    return cut[: i + 1] if i >= limit * 0.5 else cut.rstrip("、, ") + "…"
 
 
 # ---------- 記事の選定 ----------
@@ -279,14 +291,18 @@ def generate(cands, max_articles, end, hours, log=print):
         "actors": Counter(x for a in cands for x in strs(info_of(a).get("threat_actors"))).most_common(5),
         "malware": Counter(x for a in cands for x in strs(info_of(a).get("malware"))).most_common(5),
     }
-    editor_in = {"articles": [{"id": x["id"], "headline": x["headline"], "category": x["category"], "summary": x["summary"][:120]} for x in digest],
-                 "vulnerabilities": [{"cve": v["cve"], "cvss": v["cvss"]["score"] if v["cvss"] else None, "kev": bool(v["kev"])} for v in vulns[:8]],
+    editor_in = {"articles": [{"id": sid_of[a["id"]], "headline": a["an"]["headline"], "category": a.get("category"),
+                               "importance": info_of(a).get("importance", ""), "impact": a["an"]["impact"][:80],
+                               "summary": a["an"]["summary"][:160]} for a in chosen],
+                 "vulnerabilities": [{"cve": v["cve"], "product": v["product"], "cvss": v["cvss"]["score"] if v["cvss"] else None,
+                                      "kev": bool(v["kev"]), "ransomware": bool(v["kev"] and v["kev"]["ransomware"])} for v in vulns[:8]],
+                 "top_actors": [k for k, _ in stats["actors"]], "top_malware": [k for k, _ in stats["malware"]],
                  "stats": {k: stats[k] for k in ("candidates", "kev_count", "critical_count", "kev_new_7d")}}
     summary, priorities, outlook = "", [], ""
     try:
         d, _ = llm.ask_json("editor", EDITOR.replace("@@DATA@@", json.dumps(editor_in, ensure_ascii=False)),
                             check=lambda x: isinstance(x, dict) and x.get("summary"))
-        summary = scrub_cves(clip(strip_urls(d.get("summary")), 800), known)
+        summary = fit_summary(scrub_cves(strip_urls(d.get("summary")), known))
         outlook = scrub_cves(clip(strip_urls(d.get("outlook")), 200), known)
         for it in (d.get("priorities") or [])[:3]:
             if isinstance(it, dict) and it.get("title"):
@@ -295,7 +311,7 @@ def generate(cands, max_articles, end, hours, log=print):
                                    "refs": valid_refs(it.get("refs"), sids)})
     except Exception as e:
         log(f"サマリーの作成に失敗: {str(e)[:120]}")
-        summary = "本日の主な話題: " + " / ".join(x["headline"] for x in digest[:4])
+        summary = "【AIによるサマリーを作成できなかったため、主な話題の見出しを表示しています】" + " / ".join(x["headline"] for x in digest[:4])
 
     news = [{"sid": sid_of[a["id"]], "headline": a["an"]["headline"], "summary": a["an"]["summary"], "impact": a["an"]["impact"],
              "category": a.get("category") or "", "tags": list(a.get("tags") or []), "importance": info_of(a).get("importance", ""),
