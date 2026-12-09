@@ -14,7 +14,7 @@ st.title("情報源の管理")
 st.caption("RSS/AtomのURLを登録すると、次回の自動実行(30分ごと)から記事が取り込まれます。")
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; cti-rss-bot/1.0)"}
-MAX_FEEDS = 50
+MAX_FEEDS = 75
 
 flash = st.session_state.pop("flash", None)
 if flash:
@@ -79,7 +79,7 @@ if submitted:
                 )
                 conn.commit()
                 if cur.rowcount:
-                    st.success(f"追加しました: {label}(記事{n}件を確認)")
+                    st.success(f"追加しました: {label}(記事{n}件を確認)。過去の記事も、次回の取得で一度に取り込まれます")
                 else:
                     st.warning("このURLは、すでに登録されています")
             cur.close()
@@ -89,17 +89,56 @@ if submitted:
 st.subheader("登録済みの情報源")
 conn = get_conn()
 df = pd.read_sql(
-    "SELECT id, name, url, enabled, last_fetched_at, last_status "
-    "FROM feeds ORDER BY id",
+    "SELECT id, name, url, enabled, last_fetched_at, last_status FROM feeds ORDER BY id",
     conn,
 )
 conn.close()
-df["delete"] = False
+
+total = len(df)
+df["_name"] = df["name"].fillna("").str.lower()
+df["_err"] = df["last_status"].fillna("").str.startswith("エラー")
+
+SORTS = {
+    "登録が古い順": (["id"], [True]),
+    "登録が新しい順": (["id"], [False]),
+    "表示名(昇順)": (["_name", "id"], [True, True]),
+    "表示名(降順)": (["_name", "id"], [False, True]),
+    "最終取得が新しい順": (["last_fetched_at", "id"], [False, True]),
+    "最終取得が古い順": (["last_fetched_at", "id"], [True, True]),
+    "エラーを上に": (["_err", "id"], [False, True]),
+    "停止中を上に": (["enabled", "id"], [True, True]),
+    "有効を上に": (["enabled", "id"], [False, True]),
+}
+
+c1, c2, c3 = st.columns([1.6, 2.4, 1.4])
+sort_label = c1.selectbox("並び替え", list(SORTS))
+kw = c2.text_input("絞り込み(表示名・URL)")
+status_f = c3.selectbox("表示", ["すべて", "有効のみ", "停止中のみ", "エラーのみ"])
+
+view = df
+if kw:
+    view = view[view["name"].str.contains(kw, case=False, na=False, regex=False)
+                | view["url"].str.contains(kw, case=False, na=False, regex=False)]
+if status_f == "有効のみ":
+    view = view[view["enabled"]]
+elif status_f == "停止中のみ":
+    view = view[~view["enabled"]]
+elif status_f == "エラーのみ":
+    view = view[view["_err"]]
+
+cols, asc = SORTS[sort_label]
+view = view.sort_values(cols, ascending=asc, na_position="last")
+view = view.drop(columns=["_name", "_err"]).reset_index(drop=True)
+view["delete"] = False
+
+st.caption(f"登録済み: {total}件 / 上限 {MAX_FEEDS}件 ・ 表示中: {len(view)}件 "
+           f"・ 並び替えや絞り込みを変えると、保存していない変更は取り消されます。先に「変更を保存」を押してください。")
 
 edited = st.data_editor(
-    df,
+    view,
     hide_index=True,
-    key="feeds_editor",
+    height=min(38 + 35 * max(len(view), 1), 600),
+    key=f"feeds_editor|{sort_label}|{kw}|{status_f}",
     disabled=["id", "url", "last_fetched_at", "last_status"],
     column_config={
         "id": "ID",
