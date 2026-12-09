@@ -70,6 +70,8 @@ def build_pdf(rep):
         "sub": style("sub", fontSize=9, leading=13, textColor=colors.HexColor("#DCE6EE")),
         "mono": style("mono", fontName="JP", fontSize=8, leading=11),
         "cell": style("cell", fontSize=8, leading=11.5),
+        "h3": style("h3", fontSize=9.5, leading=14, spaceBefore=4),
+        "bul": style("bul", leftIndent=10, firstLineIndent=-10, spaceBefore=2),
     }
     urls = {s["sid"]: s["url"] for s in rep["sources"]}
     story = []
@@ -121,12 +123,21 @@ def build_pdf(rep):
         mark = '<font color="%s">【重要】</font>' % RED if n.get("importance") == "high" else ""
         meta = " ・ ".join(x for x in [n.get("category") or "", ", ".join(n.get("tags") or []), n.get("source") or ""] if x)
         note = "" if n.get("fulltext") else "(本文を取得できなかったため、概要のみで作成)"
-        block = [P(f"{mark}[{n['sid']}] {esc(n['headline'])}", "h2"), P(esc(meta), "small"), P(esc(n["summary"]))]
-        if n.get("impact"):
-            block.append(P("影響: " + esc(n["impact"]), "small"))
-        block.append(P(f"出典 [{n['sid']}] {link(n['url'])} {esc(note)}", "tiny"))
-        block.append(Spacer(1, 6))
-        story.append(KeepTogether(block))
+        story.append(KeepTogether([P(f"{mark}[{n['sid']}] {esc(n['headline'])}", "h2"), P(esc(meta), "small"),
+                                   P('<font color="#0E7C86">◆概要</font>', "h3"), P(esc(n["overview"]))]))
+        for t in n.get("key_points") or []:
+            story.append(P("・" + esc(t), "bul"))
+        for key, label, color in (("risks", "■考慮すべきリスク", RED), ("recommendations", "■体制整備の示唆", GREEN)):
+            items = n.get(key) or []
+            if not items:
+                continue
+            story.append(KeepTogether([P(f'<font color="{color}">{label}</font>', "h3"), P("・" + esc(items[0]), "bul")]))
+            for t in items[1:]:
+                story.append(P("・" + esc(t), "bul"))
+        if not n.get("detail", True):
+            story.append(P("(詳細な分析を作成できなかったため、概要のみを表示しています)", "tiny"))
+        story.append(P(f"出典 [{n['sid']}] {link(n['url'])} {esc(note)}", "tiny"))
+        story.append(Spacer(1, 10))
 
     # ---- 3 対策 ----
     section("3. 最新のセキュリティ対策")
@@ -213,8 +224,26 @@ def build_pdf(rep):
     story.append(P("言及された脅威アクター: " + (esc(" ・ ".join(f"{k}({v})" for k, v in st.get("actors", []))) or "-"), "small"))
     story.append(P("言及されたマルウェア: " + (esc(" ・ ".join(f"{k}({v})" for k, v in st.get("malware", []))) or "-"), "small"))
 
+    # ---- 7 AIコメント ----
+    section("7. AIコメント")
+    story.append(P("3つのAIエージェント(分析官・対策担当・編集長)が、本日のトピックについて会話した内容です。"
+                   "AIによる意見であり、事実の確認は参照元で行ってください。", "intro"))
+    _g = Spacer(1, 4)
+    _g.keepWithNext = True
+    story.append(_g)
+    comment = rep.get("comment") or []
+    if not comment:
+        story.append(P("本日は、AIコメントを作成できませんでした。"))
+    else:
+        who = {"editor": "#163A57", "analyst": "#0E7C86", "mitigation": "#B7410E"}
+        rows = [[P(f'<font color="{who.get(c["role"], "#163A57")}">{esc(c["speaker"])}</font>', "h3"), P(esc(c["text"]))] for c in comment]
+        t = Table(rows, colWidths=[2.4 * cm, PAGE_W - 2.4 * cm])
+        t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, -2), 0.3, colors.HexColor("#C9D4DD")),
+                               ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        story.append(t)
+
     # ---- 7 参照元 ----
-    section("7. 参照元一覧")
+    section("8. 参照元一覧")
     for s in rep["sources"]:
         note = "" if s.get("fulltext") else (" (脆弱性の参照元)" if s.get("kind") == "ref" else " (概要のみ)")
         story.append(KeepTogether([P(f"[{s['sid']}] {esc(s['title'])}{esc(note)}", "small"),
@@ -223,11 +252,12 @@ def build_pdf(rep):
                    f"NVD {link('https://nvd.nist.gov/')} ・ EPSS(FIRST) {link('https://www.first.org/epss/')}", "tiny"))
 
     # ---- 8 注記 ----
-    section("8. 作成方法と注意事項")
+    section("9. 作成方法と注意事項")
     agents = " / ".join(f"{role}: " + "・".join(f"{n}({c}回)" for n, c in d.items()) for role, d in rep["agents"].items()) or "-"
     story.append(P("・要約・分類・対策案は、無料のAIが自動で作成しており、誤りを含む場合があります。対応の判断は必ず一次情報で確認してください。", "small"))
     story.append(P("・IOCとCVE番号は、記事本文に書かれていたものだけを掲載しています(プログラムで照合)。URLは、収集した記事のものだけを掲載しています。", "small"))
     story.append(P("・対策のうち【一般】とあるものは、記事ではなく一般的な推奨事項です。", "small"))
+    story.append(P("・本文から数値を引用した記述は、記事の数値と照合し、確認できなかった記述は除外しています。", "small"))
     story.append(P(f"・使用したAI(役割: AI名): {esc(agents)}", "small"))
     story.append(P("・This product uses data from the NVD API but is not endorsed or certified by the NVD. EPSS data: FIRST.org. KEV: CISA.", "tiny"))
 

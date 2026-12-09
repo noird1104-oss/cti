@@ -15,12 +15,13 @@ import llm
 from fetch_text import fetch_article_text
 from report_pdf import build_pdf
 from vuln_sources import CVE_RE, epss_lookup, kev_recent, load_kev, nvd_lookup
+from topics import build_news, discussion
 
 load_dotenv()
 JST = ZoneInfo("Asia/Tokyo")
 URL_RE = re.compile(r"https?://\S+")
 CVE_FIND = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
-NEWS_MAX = 8
+NEWS_MAX = 5
 VULN_MAX = 25
 
 ANALYST = """あなたはサイバー脅威インテリジェンスのアナリストです。下の<article>内の記事だけを根拠に、JSONだけを返してください。
@@ -313,18 +314,17 @@ def generate(cands, max_articles, end, hours, log=print):
         log(f"サマリーの作成に失敗: {str(e)[:120]}")
         summary = "【AIによるサマリーを作成できなかったため、主な話題の見出しを表示しています】" + " / ".join(x["headline"] for x in digest[:4])
 
-    news = [{"sid": sid_of[a["id"]], "headline": a["an"]["headline"], "summary": a["an"]["summary"], "impact": a["an"]["impact"],
-             "category": a.get("category") or "", "tags": list(a.get("tags") or []), "importance": info_of(a).get("importance", ""),
-             "url": a["url"], "source": a.get("source_name") or "", "fulltext": a["fulltext"]} for a in chosen[:NEWS_MAX]]
+    news = build_news(chosen[:NEWS_MAX], sid_of, log)
     iocs = [{"sid": sid_of[a["id"]], "headline": a["an"]["headline"], "url": a["url"], "ioc_context": a["an"]["ioc_context"], "iocs": a["an"]["iocs"]}
             for a in chosen if any(a["an"]["iocs"].values())]
     sources = [{"sid": sid_of[a["id"]], "title": clip(a.get("title_ja") or a["title"], 120), "source": a.get("source_name") or "",
                 "published": a.get("published") or "", "url": a["url"], "fulltext": a.get("fulltext", False),
                 "kind": "ref" if "an" not in a else ""} for a in ordered]
+    comment = discussion(news, vulns, stats, log)
     start = end - timedelta(hours=hours)
     return {"date": end.strftime("%Y-%m-%d"), "period": f"{start:%Y-%m-%d %H:%M} 〜 {end:%Y-%m-%d %H:%M}(JST)",
             "summary": summary, "priorities": priorities, "outlook": outlook, "news": news, "mitigation": mitigation, "iocs": iocs,
-            "vulns": vulns, "stats": stats, "sources": sources, "agents": llm.usage_summary()}
+            "vulns": vulns, "stats": stats, "sources": sources, "comment": comment, "agents": llm.usage_summary()}
 
 
 # ---------- 保存・通知 ----------
