@@ -15,7 +15,7 @@ import llm
 from fetch_text import fetch_article_text
 from report_pdf import build_pdf
 from vuln_sources import CVE_RE, epss_lookup, kev_recent, load_kev, nvd_lookup
-from topics import build_news, discussion
+from topics import build_news, discussion, select_topics
 
 load_dotenv()
 JST = ZoneInfo("Asia/Tokyo")
@@ -314,7 +314,21 @@ def generate(cands, max_articles, end, hours, log=print):
         log(f"サマリーの作成に失敗: {str(e)[:120]}")
         summary = "【AIによるサマリーを作成できなかったため、主な話題の見出しを表示しています】" + " / ".join(x["headline"] for x in digest[:4])
 
-    news = build_news(chosen[:NEWS_MAX], sid_of, log)
+    def prepare(a):
+        """選んだ記事のうち、まだ本文の取得・分析をしていないものを処理する"""
+        if "an" in a:
+            return
+        text = a.pop("_text", None) or fetch_article_text(a["url"])
+        a["fulltext"] = bool(text)
+        a["body"] = text or clip(re.sub(r"<[^>]+>", " ", (a.get("summary_ja") or "") + " " + (a.get("summary") or "")), 1500)
+        try:
+            a["an"] = analyze(a)
+        except Exception as e:
+            log(f"  分析に失敗 {a['id']}: {str(e)[:120]}")
+            a["an"] = fallback_analysis(a)
+        sid_for(a)
+
+    news = build_news(select_topics(cands, chosen, vulns, refs_by_cve, prepare, log), sid_of, log)
     iocs = [{"sid": sid_of[a["id"]], "headline": a["an"]["headline"], "url": a["url"], "ioc_context": a["an"]["ioc_context"], "iocs": a["an"]["iocs"]}
             for a in chosen if any(a["an"]["iocs"].values())]
     sources = [{"sid": sid_of[a["id"]], "title": clip(a.get("title_ja") or a["title"], 120), "source": a.get("source_name") or "",

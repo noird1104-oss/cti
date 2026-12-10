@@ -2,6 +2,7 @@ import json
 import re
 
 import llm
+from fetch_text import fetch_article_text
 
 CVE_FIND = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
 URL_RE = re.compile(r"https?://\S+")
@@ -19,7 +20,7 @@ TOPIC_PROMPT = """あなたはサイバー脅威インテリジェンスのシ�
 {"overview": "概要。250〜350文字程度の1つの段落。何が起きたか、誰に影響するか、主な数値、結論や企業に求められる対応を含める",
  "key_points": ["記事の重要な事実を、数値や固有名詞を含めて1〜2文で。3〜4個"],
  "risks": ["考慮すべきリスク。「〜するリスクがある。」の形で、記事の事実を根拠に。3〜4個"],
- "recommendations": ["体制整備の示唆。具体的な対策や体制の整備。3個。記事に書かれた対策を優先し、記事にない一般的な推奨は先頭に【一般】を付ける"]}
+ "recommendations": ["体制整備の示唆。具体的な対策や体制の整備。3個。記事に書かれた対策を優先し、記事にない一般的な推奨で補ってもよい。【一般】などの注記は付けない"]}
 
 <article>
 タイトル: @@TITLE@@
@@ -75,6 +76,11 @@ def fit(text, limit):
     cut = t[:limit]
     i = cut.rfind("。")
     return cut[: i + 1] if i >= limit * 0.5 else cut.rstrip("、, ") + "…"
+
+
+def strip_tags(t):
+    """文頭などの【一般】【記事】の注記を取り除く"""
+    return re.sub(r"【(?:一般|記事)】\s*", "", str(t or "")).strip()
 
 
 def scrub(text, low):
@@ -136,11 +142,113 @@ def keep_verified(text, source_vals):
 def clean_items(items, vals, low, maxn, maxlen):
     out = []
     for it in items if isinstance(items, list) else []:
-        t = keep_verified(scrub(fit(strip_urls(it), maxlen), low), vals)
+        t = keep_verified(scrub(fit(strip_urls(strip_tags(it)), maxlen), low), vals)
         if len(t) >= 8:
             out.append(t)
         if len(out) >= maxn:
             break
+    return out
+
+
+# ---------- 2. セキュリティニュース トピックの選定(3枠・順番固定) ----------
+# 1枠目: 情報量の多い、レポート・Information
+# 2枠目: インシデント(日本の金融機関 > 金融機関 > 日本 > その他の順に優先)
+# 3枠目: 最も重要な脆弱性(KEV掲載・CVSSの高い順)
+FIN_JP = re.compile(r"銀行|信用金庫|信金|信用組合|証券|保険|損保|生保|クレジット|金融|信託|ゆうちょ|郵便貯金|決済|暗号資産|仮想通貨|ネットバンキング|ネット銀行|消費者金融")
+FIN_EN = re.compile(r"\b(bank|banks|banking|securities|insurance|insurer|financial|fintech|credit union|brokerage|payment|payments|crypto exchange)\b", re.I)
+JP_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+JP_HINT = re.compile(r"日本|国内|Japan|JPCERT|JVN", re.I)
+INCIDENT_KW = re.compile(r"漏えい|漏洩|流出|不正アクセス|不正ログイン|ランサム|サイバー攻撃|breach|leak|ransomware|compromis|hacked|cyberattack|data theft|stolen", re.I)
+REPORT_KW = re.compile(r"report|survey|trends|annual|landscape|statistics|white ?paper|統計|報告書|白書|レポート|調査|動向|実態|年次|四半期|\bQ[1-4]\b", re.I)
+
+
+def _text(a):
+    summary = re.sub(r"<[^>]+>", " ", a.get("summary") or "")
+    return " ".join(str(x) for x in [a.get("title"), a.get("title_ja"), summary, a.get("summary_ja"), a.get("source_name")] if x)
+
+
+def is_japan(a):
+    own = (a.get("title") or "") + " " + re.sub(r"<[^>]+>", " ", a.get("summary") or "")
+    return bool(JP_CHARS.search(own)) or bool(JP_HINT.search(_text(a)))
+
+
+def is_financial(a):
+    t = _text(a)
+    return bool(FIN_JP.search(t) or FIN_EN.search(t))
+
+
+def is_incident(a):
+    return (a.get("category") == "インシデント・漏えい" or "情報漏えい" in (a.get("tags") or [])
+            or (not a.get("category") and bool(INCIDENT_KW.search(a.get("title") or ""))))
+
+
+def incident_tier(a):
+    jp, fin = is_japan(a), is_financial(a)
+    return 0 if (jp and fin) else 1 if jp else 2 if fin else 3
+
+def vuln_facts(v):
+    parts = [v["cve"]] + ([v["product"]] if v.get("product") else [])
+    if v.get("cvss"):
+        parts.append(f"CVSS {v['cvss']['score']:.1f}({v['cvss']['severity']})")
+    if v.get("kev"):
+        parts.append(f"KEV掲載(期限 {v['kev']['dueDate']})" + ("・ランサムウェア悪用あり" if v["kev"].get("ransomware") else ""))
+    if v.get("epss"):
+        parts.append(f"EPSS {v['epss']['epss'] * 100:.1f}%")
+    return " ・ ".join(parts)
+
+
+def select_topics(cands, chosen, vulns, refs_by_cve, prepare, log=print):
+    """ニュースの3枠を選び、[(枠, 記事)] の順(レポート→インシデント→脆弱性)で返す"""
+    taken, picked = set(), {}
+
+    # 1枠目: レポート・Information(本文の情報量が多いもの)
+    pool = [a for a in cands if a.get("category") == "Information" or "調査レポート" in (a.get("tags") or [])
+            or REPORT_KW.search(a.get("title") or "")]
+
+    def pre(a):
+        t = _text(a)
+        return ((10 if "調査レポート" in (a.get("tags") or []) else 0) + (5 if a.get("category") == "Information" else 0)
+                + (3 if REPORT_KW.search(a.get("title") or "") else 0) + min(len(t) / 200, 5) + min(len(re.findall(r"\d", t)) / 5, 5))
+
+    for a in sorted(pool, key=pre, reverse=True)[:4]:           # 上位4件だけ、本文を取得して情報量を測る
+        text = a["_text"] if "_text" in a else a.setdefault("_text", fetch_article_text(a["url"]))
+        a["_volume"] = min(len(text), 6000) / 60 + 3 * min(len(checked_numbers(text)), 15) + pre(a)
+    ranked = [a for a in pool if "_volume" in a]
+    if ranked:
+        picked["report"] = max(ranked, key=lambda a: (a["_volume"], a["id"]))
+        taken.add(picked["report"]["id"])
+
+    # 2枠目: インシデント(日本の金融機関を最優先)
+    inc = [a for a in cands if is_incident(a) and a["id"] not in taken]
+    if inc:
+        picked["incident"] = min(inc, key=lambda a: (incident_tier(a), -a.get("score", 0), -a["id"]))
+        taken.add(picked["incident"]["id"])
+
+    # 3枠目: 最も重要な脆弱性(vulns は、KEV掲載→CVSSの高い順に並んでいる)
+    for v in vulns:
+        arts = [a for a in refs_by_cve.get(v["cve"], []) if a["id"] not in taken]
+        if arts:
+            a = max(arts, key=lambda a: (a.get("score", 0), a["id"]))
+            a["facts"] = vuln_facts(v)
+            picked["vuln"] = a
+            taken.add(a["id"])
+            break
+
+    # 該当がない枠は、残りで最もスコアの高い記事で埋める
+    rest = sorted((a for a in cands if a["id"] not in taken), key=lambda a: (-a.get("score", 0), -a["id"]))
+    out = []
+    for slot in ("report", "incident", "vuln"):
+        a = picked.get(slot)
+        if a is None and rest:
+            a = rest.pop(0)
+            slot = "other"
+            taken.add(a["id"])
+        if a is not None:
+            a["slot"] = slot
+            out.append(a)
+    for a in out:
+        prepare(a)
+    log("ニュースの選定: " + " / ".join(f"{a['slot']}=#{a['id']}" for a in out))
     return out
 
 
@@ -174,12 +282,13 @@ def build_news(items, sid_of, log=print):
             deep = {"overview": an["summary"], "key_points": [], "risks": [], "recommendations": []}
             detail = False
         if not deep["recommendations"]:
-            deep["recommendations"] = list(an["mitigations"])[:3]
+            deep["recommendations"] = [strip_tags(m) for m in an["mitigations"]][:3]
         info = a["ai_info"] if isinstance(a.get("ai_info"), dict) else {}
         news.append({"sid": sid_of[a["id"]], "headline": an["headline"], **deep, "detail": detail,
                      "category": a.get("category") or "", "tags": list(a.get("tags") or []),
                      "importance": info.get("importance", ""), "url": a["url"],
-                     "source": a.get("source_name") or "", "fulltext": a.get("fulltext", False)})
+                     "source": a.get("source_name") or "", "fulltext": a.get("fulltext", False),
+                     "slot": a.get("slot", "other"), "facts": a.get("facts", "")})
         log(f"  [{sid_of[a['id']]}] {'詳細分析' if detail else '概要のみ'}")
     return news
 

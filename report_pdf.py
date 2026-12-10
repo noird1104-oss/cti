@@ -3,7 +3,7 @@ import os
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
@@ -72,6 +72,7 @@ def build_pdf(rep):
         "cell": style("cell", fontSize=8, leading=11.5),
         "h3": style("h3", fontSize=9.5, leading=14, spaceBefore=4),
         "bul": style("bul", leftIndent=10, firstLineIndent=-10, spaceBefore=2),
+        "badge": style("badge", fontSize=9, leading=13, alignment=TA_CENTER),
     }
     urls = {s["sid"]: s["url"] for s in rep["sources"]}
     story = []
@@ -106,12 +107,6 @@ def build_pdf(rep):
                              ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
                              ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 8)]))
     story.append(box)
-    if rep["priorities"]:
-        story.append(Spacer(1, 6))
-        story.append(P("本日の優先事項", "h2"))
-        for i, p in enumerate(rep["priorities"], 1):
-            story.append(KeepTogether([P(f"{i}. {esc(p['title'])}"), P(esc(p["reason"]), "small"),
-                                       P(refs_html(p["refs"], urls), "tiny"), Spacer(1, 4)]))
     if rep.get("outlook"):
         story.append(P("今後の注意: " + esc(rep["outlook"]), "small"))
 
@@ -119,25 +114,44 @@ def build_pdf(rep):
     section("2. セキュリティニュース トピック")
     if not rep["news"]:
         story.append(P("対象期間に、取り上げる記事がありませんでした。"))
+    SLOT = {"report": ("レポート<br/>Information", "#0E7C86"), "incident": ("インシデント", "#B3261E"),
+            "vuln": ("脆弱性", "#6A4C93"), "other": ("注目トピック", "#4A6A85")}
+    BLOCKS = {"overview": ("概要", "#163A57", "#EAF1F7"), "risks": ("考慮すべきリスク", "#D9480F", "#FFF3E8"),
+              "recommendations": ("体制整備の示唆", "#2E7D32", "#EAF6EC")}
+
+    def block(key, flows):
+        title, color, bg = BLOCKS[key]
+        t = Table([[[P(f'<font color="{color}">{title}</font>', "h3")] + flows]], colWidths=[PAGE_W])
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)), ("LINEBEFORE", (0, 0), (0, -1), 3, colors.HexColor(color)),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                               ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        return t
+
     for n in rep["news"]:
+        label, color = SLOT.get(n.get("slot"), SLOT["other"])
         mark = '<font color="%s">【重要】</font>' % RED if n.get("importance") == "high" else ""
         meta = " ・ ".join(x for x in [n.get("category") or "", ", ".join(n.get("tags") or []), n.get("source") or ""] if x)
         note = "" if n.get("fulltext") else "(本文を取得できなかったため、概要のみで作成)"
-        story.append(KeepTogether([P(f"{mark}[{n['sid']}] {esc(n['headline'])}", "h2"), P(esc(meta), "small"),
-                                   P('<font color="#0E7C86">◆概要</font>', "h3"), P(esc(n["overview"]))]))
-        for t in n.get("key_points") or []:
-            story.append(P("・" + esc(t), "bul"))
-        for key, label, color in (("risks", "■考慮すべきリスク", RED), ("recommendations", "■体制整備の示唆", GREEN)):
+        title_cell = [P(f"{mark}{esc(n['headline'])}", "h2")]
+        if n.get("facts"):
+            title_cell.append(P(esc(n["facts"]), "small"))
+        title_cell.append(P(esc(meta), "small"))
+        head = Table([[P(f'<font color="#FFFFFF">{label}</font>', "badge"), title_cell]], colWidths=[3.2 * cm, PAGE_W - 3.2 * cm])
+        head.setStyle(TableStyle([("BACKGROUND", (0, 0), (0, 0), colors.HexColor(color)), ("BACKGROUND", (1, 0), (1, 0), LIGHT),
+                                  ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                                  ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        overview = [P(esc(n["overview"]))] + [P("・" + esc(t), "bul") for t in n.get("key_points") or []]
+        story.append(KeepTogether([head, Spacer(1, 3), block("overview", overview)]))
+        for key in ("risks", "recommendations"):
             items = n.get(key) or []
-            if not items:
-                continue
-            story.append(KeepTogether([P(f'<font color="{color}">{label}</font>', "h3"), P("・" + esc(items[0]), "bul")]))
-            for t in items[1:]:
-                story.append(P("・" + esc(t), "bul"))
+            if items:
+                story.append(Spacer(1, 3))
+                story.append(block(key, [P("・" + esc(t), "bul") for t in items]))
         if not n.get("detail", True):
             story.append(P("(詳細な分析を作成できなかったため、概要のみを表示しています)", "tiny"))
+        story.append(Spacer(1, 3))
         story.append(P(f"出典 [{n['sid']}] {link(n['url'])} {esc(note)}", "tiny"))
-        story.append(Spacer(1, 10))
+        story.append(Spacer(1, 14))
 
     # ---- 3 対策 ----
     section("3. 最新のセキュリティ対策")
@@ -258,6 +272,7 @@ def build_pdf(rep):
     story.append(P("・IOCとCVE番号は、記事本文に書かれていたものだけを掲載しています(プログラムで照合)。URLは、収集した記事のものだけを掲載しています。", "small"))
     story.append(P("・対策のうち【一般】とあるものは、記事ではなく一般的な推奨事項です。", "small"))
     story.append(P("・本文から数値を引用した記述は、記事の数値と照合し、確認できなかった記述は除外しています。", "small"))
+    story.append(P("・「体制整備の示唆」には、記事に書かれていない一般的な推奨事項が含まれることがあります。", "small"))
     story.append(P(f"・使用したAI(役割: AI名): {esc(agents)}", "small"))
     story.append(P("・This product uses data from the NVD API but is not endorsed or certified by the NVD. EPSS data: FIRST.org. KEV: CISA.", "tiny"))
 
